@@ -83,3 +83,33 @@ This processes original MH (588), AOD (368), and ABS LGA SEIFA (2,176) observati
 
 A successful run writes `data/processed/real_data_acceptance.json` with `"result": "PASS"`. The report is **gitignored** and must be checked before accepting the actual source files. It is an ETL/data-contract gate, **not** a substitute for the Streamlit browser inspection or legal data licensing decision.
 
+
+### Private browser regression check
+
+With the nine accepted CSVs and the official LHD boundary file staged locally,
+start the private app and run the opt-in browser smoke test:
+
+```bash
+python -m etl.download --boundaries
+python -m etl.acceptance
+streamlit run app.py --server.address 127.0.0.1 --server.port 8518
+# In a second terminal using the same virtual environment:
+python -m pip install playwright
+python -m playwright install chromium
+python tests/browser_indicator_smoke.py
+```
+
+The smoke test switches mental health → AOD → mental health and verifies the
+downloaded filenames, indicator IDs, row counts and map values against the
+latest rows in the matching CSV. It checks the operating allocation export
+preserves blanks. It also loads the dashboard at 390 px without WebGL,
+checks that Far West and coastal Northern NSW are in the initial frame, and
+verifies the district values table and the label for unpublished data.
+Use `--desktop-only` for a desktop-only smoke check.
+
+The interactive map uses SVG paths simplified for display, without tiles or
+WebGL, and keeps the full audited LHD extent for either series. Missing
+districts are drawn in grey and listed as not published, never valued at zero.
+The source boundary file and full-resolution audit are unchanged. Passing
+these checks does not grant release or redistribution rights; see
+[the source reuse register](DATA_LICENSING.md).

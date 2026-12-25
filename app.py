@@ -6,8 +6,10 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
+from shapely.errors import ShapelyError
 from analysis.forecast import ForecastUnavailable, forecast_monthly_counts, forecast_quarterly_rate, forecast_annual_rate
 from analysis.geography import join_key
+from analysis.lhd_map import district_figure, district_rows, map_geometry_data
 from etl.audit_geography import audit_lhd_geojson, GeographyAuditError
 
 ROOT = Path(__file__).resolve().parent
@@ -80,7 +82,7 @@ def resource_dashboard(tables: dict[str, pd.DataFrame]) -> None:
         frame=tables[key]
         st.download_button("Export " + title + " CSV", frame.to_csv(index=False).encode("utf-8"),
                            file_name="geohealth_"+key+".csv", mime="text/csv",
-                           key="download_"+key)
+                           key="download_"+key, on_click="ignore")
 
 @st.cache_data(show_spinner=False)
 def load_observations() -> pd.DataFrame:
@@ -91,46 +93,56 @@ def load_observations() -> pd.DataFrame:
     return data
 
 @st.cache_data(show_spinner=False)
-def load_geojson() -> dict | None:
-    if BOUNDARIES.is_file():
-        data = json.loads(BOUNDARIES.read_text(encoding="utf-8"))
-        if data.get("type") == "FeatureCollection":
-            return data
-    return None
+def map_geometry(path: Path, modified_ns: int, size: int) -> list[dict]:
+    # Audit the original file before simplifying shapes for display. Include
+    # metadata in the cache key so a refreshed boundary file is read again.
+    boundaries = json.loads(path.read_text(encoding="utf-8"))
+    audit_lhd_geojson(boundaries)
+    return map_geometry_data(boundaries)
 
-def draw_map(latest: pd.DataFrame, boundaries: dict | None) -> None:
-    if boundaries is None:
-        st.info("Download official LHD geometry: python -m etl.download --boundaries")
+
+def draw_map(latest: pd.DataFrame, indicator_id: str) -> None:
+    if latest.empty or not latest.geography_type.eq("LHD").all():
+        st.info("No local health district observations to map.")
         return
-    if not latest.geography_type.eq("LHD").all():
-        st.info("Map currently supports LHD source observations; no PHN/LGA allocation is inferred.")
-        return
+    observations = latest[latest.geography_name != "All LHDs"]
     try:
-        audit_lhd_geojson(boundaries)
-    except GeographyAuditError as error:
+        info = BOUNDARIES.stat()
+        districts = map_geometry(BOUNDARIES, info.st_mtime_ns, info.st_size)
+    except FileNotFoundError:
+        st.info("Download official LHD geometry: python -m etl.download --boundaries")
+        districts = []
+    except (GeographyAuditError, ShapelyError, ValueError, OSError) as error:
         st.error(f"Map withheld: official boundary integrity check failed: {error}")
-        return
-    geo = json.loads(json.dumps(boundaries))
-    for feature in geo["features"]:
-        feature["properties"]["JOIN_KEY"] = join_key(feature["properties"].get("lhd_name", ""))
-    values = latest[latest.geography_name != "All LHDs"].copy()
-    if values.empty:
-        st.info("All LHDs is a published benchmark, not a separate geographic polygon.")
-        return
-    values["JOIN_KEY"] = values.geography_name.map(join_key)
-    keys = {f["properties"]["JOIN_KEY"] for f in geo["features"]}
-    not_matched = sorted(set(values.loc[~values.JOIN_KEY.isin(keys), "geography_name"]))
-    if not_matched:
-        st.warning("Missing geography matches (not reassigned): " + ", ".join(not_matched))
-    values = values[values.JOIN_KEY.isin(keys)]
-    if values.empty:
-        return
-    fig = px.choropleth(values, geojson=geo, locations="JOIN_KEY",
-        featureidkey="properties.JOIN_KEY", color="value",
-        hover_name="geography_name", title="Latest source-observed period")
-    fig.update_geos(fitbounds="locations", visible=False)
-    fig.update_layout(margin=dict(l=0, r=0, t=40, b=0), height=560)
-    st.plotly_chart(fig, use_container_width=True)
+        districts = []
+
+    period = latest.period.iloc[0].date().isoformat()
+    st.caption(f"Latest source-observed period: {period}. Unit: {latest.unit.iloc[0]}. "
+               "Grey districts have no published value for this period; grey does not mean zero.")
+    if districts:
+        known = {d["key"] for d in districts}
+        unmatched = sorted(name for name in observations.geography_name.unique() if join_key(name) not in known)
+        if unmatched:
+            st.warning("Missing geography matches (not reassigned): " + ", ".join(unmatched))
+        rows = district_rows(districts, latest)
+        st.plotly_chart(district_figure(districts, rows, indicator_id),
+                        key=f"lhd_map_{indicator_id}", use_container_width=True,
+                        config={"displaylogo": False, "scrollZoom": False,
+                                "modeBarButtonsToRemove": ["select2d", "lasso2d"]})
+    else:
+        rows = [{"district": r.geography_name, "value": r.value} for r in observations.itertuples()]
+
+    # Use a native HTML table so the same data are readable with or without
+    # browser graphics acceleration. Include unmatched rows without mapping them.
+    shown = {join_key(r["district"]) for r in rows}
+    rows += [{"district": r.geography_name, "value": r.value}
+             for r in observations.itertuples() if join_key(r.geography_name) not in shown]
+    st.subheader("District values")
+    st.table(pd.DataFrame([
+        {"District": r["district"].removesuffix(" Local Health District").removesuffix(" LHD"),
+         "Value": "Not published" if pd.isna(r["value"]) else f'{r["value"]:g}'}
+        for r in sorted(rows, key=lambda item: item["district"])
+    ], columns=["District", "Value"]))
 
 def main() -> None:
     st.set_page_config(page_title="GeoHealth NSW", layout="wide")
@@ -151,7 +163,8 @@ def main() -> None:
     subset = data[data.geography_type == geography]
     indicator_names = dict(zip(subset.indicator, subset.indicator_id))
     indicator = st.sidebar.selectbox("Indicator", sorted(indicator_names))
-    selected = subset[subset.indicator_id == indicator_names[indicator]].copy()
+    indicator_id = indicator_names[indicator]
+    selected = subset[subset.indicator_id == indicator_id].copy()
     area = st.sidebar.selectbox("Jurisdiction", sorted(selected.geography_name.unique()))
     first, last = selected.period.min(), selected.period.max()
     if selected.frequency.iloc[0] == "quarterly":
@@ -161,6 +174,13 @@ def main() -> None:
     else:
         span = f"{first:%b %Y} to {last:%b %Y}"
     st.caption(f"{geography} · {indicator} · {span} · {selected.unit.iloc[0]} ({selected.value_kind.iloc[0]})")
+    # Keep the visible label, media payload and filename bound to the same
+    # selected indicator. The download itself must not trigger a rerun.
+    st.download_button(
+        f"Export {indicator} (CSV)", selected.to_csv(index=False).encode("utf-8"),
+        file_name=f"geohealth_{indicator_id}.csv", mime="text/csv",
+        key=f"download_indicator_{indicator_id}", on_click="ignore",
+    )
     if selected.value_kind.iloc[0] == "rate":
         if selected.frequency.iloc[0] == "annual":
             st.info("AOD: annual financial-year **age-standardised hospitalisation rates** per 100,000; not presentation counts, distinct people or prevalence. These rates are adjusted to the Australian 2001 reference population.")
@@ -193,7 +213,7 @@ def main() -> None:
         if geography == "LGA":
             st.info("LGA SEIFA values are available for comparison and ranking; an official 2021 LGA polygon layer is not yet loaded. LHD geometry cannot be used to display LGA scores.")
         else:
-            draw_map(latest, load_geojson())
+            draw_map(latest, indicator_id)
     area_data = selected[selected.geography_name == area].sort_values("period")
     with tabs[2]:
         st.subheader(area)
@@ -267,8 +287,6 @@ def main() -> None:
     with st.expander("Provenance and interpretation"):
         st.dataframe(selected[["indicator", "agency", "source_url", "unit", "frequency", "data_status"]].drop_duplicates(), hide_index=True)
         st.caption("Service access, capacity, coding and referral changes can alter utilisation independently of underlying population need.")
-    st.download_button("Export current indicator (CSV)", selected.to_csv(index=False).encode("utf-8"),
-                       file_name="geohealth_export.csv", mime="text/csv")
 
 if __name__ == "__main__":
     main()
